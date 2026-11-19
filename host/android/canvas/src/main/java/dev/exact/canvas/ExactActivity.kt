@@ -297,7 +297,8 @@ open class ExactActivity : Activity() {
      * sent it. A new one adopts the host, which paints everything again for it; the app is as it was.
      */
     private fun read() {
-        natives?.let { nativeState = it.lifecycle.save(); it.destroyAll() }
+        val elements = Natives(this, { AssetRoot.of(this) }, Extensions.withViews(modules), video)
+        natives?.let { nativeState = it.lifecycle.save(); it.movePlayback(elements); it.destroyAll() }
         fields?.leaving()
         root.removeAllViews()
         // Before the host boots: its first layout measures the app's text fields in a field of this activity's
@@ -363,7 +364,6 @@ open class ExactActivity : Activity() {
         Exact.answered = { view.onPublished() }
         Exact.turned = { view.turned() }
         if (input) view.keys = Keys(view)
-        val elements = Natives(this, { AssetRoot.of(this) }, Extensions.withViews(modules), video)
         natives = elements
         elements.lifecycle.restore(nativeState)
         nativeState = null
@@ -602,8 +602,7 @@ open class ExactActivity : Activity() {
         if (reads()) Extensions.stopped(isChangingConfigurations)
         view.running(false, reads())
         natives?.lifecycle?.event(ViewLifecycle.STOP)
-        // Videos pause and let go of their decoders; each keeps its place for the reader made at the next start.
-        natives?.stopMedia()
+        natives?.stopMedia(allowBackground = !isFinishing && !isChangingConfigurations)
         // Behind the hide, the pads' release and the stop of the turns (none queued after it), what they and anything
         // since the pause committed is on disk before Android may kill it.
         if (!Exact.drainStore()) android.util.Log.w("exact", "the store's writes did not finish before the stop")

@@ -98,6 +98,7 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
     private var pendingSeek: Double? = null
     private var seekLanded = false
     private var claim: AudioClaim? = null
+    private var playback: Playback.Claim? = null
     private val focusType: String? = audioSession(context).takeIf { it == "playback" }
     private val access = context.getSystemService(AccessibilityManager::class.java)
     /** exact2's focus is on this controller: it holds the window's focus, so keys reach Media3's own handling (D4). */
@@ -108,6 +109,7 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
     override val view: View get() = frame
     override val lendable: Boolean get() = controls == null
     override val engaged: Boolean get() = !projection.paused && !eligible()
+    override val backgroundPlayback: Boolean get() = playback != null && !projection.paused
     override val controller: View? get() = controls
 
     init {
@@ -124,7 +126,7 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
         this.sink = null
         projection.load(restoring = false, paused = true)
         tick(false)
-        releaseFocus()
+        releasePlayback()
         exo.playWhenReady = false
         exo.stop()
         exo.clearMediaItems()
@@ -135,6 +137,8 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
         videoW = 0; videoH = 0
         this.sink = sink
     }
+
+    override fun move(sink: MediaSink) { this.sink = sink; pushState() }
 
     override fun update(props: JSONObject, width: Int, height: Int, from: MediaRecord.Resume?) {
         val before = if (from != null) runCatching { JSONObject(from.applied) }.getOrNull() else applied
@@ -161,7 +165,7 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
         exo.volume = if (muted) 0f else volume
         exo.repeatMode = if (props.optBoolean("loop")) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         keepAwake = props.optBoolean("preventsDisplaySleepDuringVideoPlayback", true)
-        frame.keepScreenOn = keepAwake && projection.playing
+        frame.keepScreenOn = !audio && keepAwake && projection.playing
         timed = props.optBoolean("timeupdate")
         tick(exo.isPlaying)
         tracks(props)
@@ -186,6 +190,10 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
         if (!muted && volume > 0f && !projection.paused && claim == null && !claimFocus()) {
             pause(author = false)
             projection.event("error", "not-allowed")
+        }
+        if (audio) {
+            if (projection.paused || muted || volume == 0f || error != null || unavailable != null) releasePlayback()
+            else claimPlayback()
         }
         applied = props
         pushState()
@@ -218,7 +226,7 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
         if (props.optString("preload") != "none" || (restoring && !from.paused)) prepare()
         // A node that was playing plays on, claiming focus again; refused, it stays paused (D8).
         if (restoring && !projection.paused) {
-            if (muted || volume == 0f || claimFocus()) start()
+            if (claimPlaybackFocus()) start()
             else { projection.pause(); projection.event("error", "not-allowed") }
         }
     }
@@ -260,7 +268,11 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
     private fun play(ask: Ask) {
         if (ask == Ask.AUTHOR) { overridden = true; resumes = false }
         if (!projection.paused) return
-        if (!muted && volume > 0f && !claimFocus()) { projection.event("error", "not-allowed"); return }
+        if (!claimPlaybackFocus()) {
+            exo.playWhenReady = false
+            projection.event("error", "not-allowed")
+            return
+        }
         if (projection.ended) { projection.seek(0.0); exo.seekTo(0) }
         projection.play(autoplay = ask != Ask.AUTHOR)
         begin()
@@ -276,7 +288,8 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
         if (author) { overridden = true; resumes = false }
         projection.pause()
         exo.playWhenReady = false
-        releaseFocus()
+        releasePlayback()
+        pushState()
     }
 
     private fun prepare() { prepared = true; exo.prepare() }
@@ -297,7 +310,7 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
 
     /** Chrome's off-screen rule holds: a muted video its `autoplay` started, `paused` unbound, no other play or pause. */
     private fun eligible(props: JSONObject? = applied) =
-        props != null && !overridden && props.optBoolean("autoplay") && props.optBoolean("muted") && props.isNull("paused")
+        !audio && props != null && !overridden && props.optBoolean("autoplay") && props.optBoolean("muted") && props.isNull("paused")
 
     override fun snapshot(): MediaRecord.Resume? {
         if (src.isEmpty()) return null
@@ -311,7 +324,7 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
         full.leave()
         if (!projection.paused) { val rule = eligible(); projection.pause(); if (rule) resumes = true }
         exo.playWhenReady = false
-        releaseFocus()
+        releasePlayback()
         tick(false)
     }
 
@@ -320,7 +333,7 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
         sink = null
         full.leave()
         tick(false)
-        releaseFocus()
+        releasePlayback()
         exo.release()
     }
 
@@ -456,7 +469,7 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
     }
 
     private fun tracks(props: JSONObject) {
-        val params = exo.trackSelectionParameters.buildUpon()
+        val params = exo.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, audio)
         val max = Picture.resolution(props.optString("preferredMaximumResolution").takeIf { it.isNotEmpty() })
         if (max != null) params.setMaxVideoSize(max.first, max.second) else params.clearVideoSizeConstraints()
         val bits = props.optDouble("preferredPeakBitRate", 0.0)
@@ -485,14 +498,15 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
                 Player.STATE_ENDED -> if (exo.repeatMode == Player.REPEAT_MODE_OFF) {
                     projection.end()
                     exo.playWhenReady = false
-                    releaseFocus()
+                    releasePlayback()
+                    pushState()
                 }
             }
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             projection.playing(isPlaying)
-            frame.keepScreenOn = keepAwake && isPlaying
+            frame.keepScreenOn = !audio && keepAwake && isPlaying
             tick(isPlaying)
         }
 
@@ -533,6 +547,7 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
             if (e.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED) {
                 // Not a media error: the device's decoders are all held (D1).
                 unavailable = "no decoder free"
+                if (backgroundPlayback) pause(author = false)
                 pushState()
                 return
             }
@@ -557,6 +572,7 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
 
     private fun fail(code: String) {
         error = code
+        if (backgroundPlayback) pause(author = false)
         projection.event("error", code)
         pushState()
     }
@@ -582,6 +598,7 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
     private fun currentTime() = projection.seekTarget ?: (exo.currentPosition / 1000.0)
 
     private fun pushState() {
+        playback?.update(exo.isPlaying, title = exo.mediaMetadata.title?.toString(), buffering = exo.playbackState == Player.STATE_BUFFERING)
         val sink = sink ?: return
         val format = exo.videoFormat
         val state = JSONObject()
@@ -605,6 +622,29 @@ class MediaPlayer(private val context: Context) : VideoPlayer {
             .put("rendition", format?.let { JSONObject().put("width", it.width).put("height", it.height).put("bitrate", it.bitrate) } ?: JSONObject.NULL)
         unavailable?.let { state.put("unavailable", it) }
         sink.state(state.toString())
+    }
+
+    private fun claimPlaybackFocus(): Boolean {
+        if (muted || volume == 0f) return true
+        claimPlayback()
+        if (claimFocus()) return true
+        releasePlayback()
+        return false
+    }
+
+    private fun claimPlayback() {
+        if (!audio || focusType == null || playback != null || exo.mediaItemCount == 0 || error != null || unavailable != null) return
+        playback = Playback.claim(context, play = { play(Ask.AUTHOR) }, pause = { pause(author = true) })
+        if (playback != null) exo.setWakeMode(C.WAKE_MODE_LOCAL)
+    }
+
+    private fun releasePlayback() {
+        playback?.let {
+            playback = null
+            it.release()
+            exo.setWakeMode(C.WAKE_MODE_NONE)
+        }
+        releaseFocus()
     }
 
     /** A claim on the process's focus while it plays with sound under `audio_session: "playback"` (D8). */

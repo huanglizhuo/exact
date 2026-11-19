@@ -21,7 +21,7 @@ import org.json.JSONObject
 
 /**
  * The host's foreground services (LLP 1133.033 D2): one service class per kind of claim, declared in the app's
- * manifest only when a granted line derives it (`device.microphone-background` declares [Capture] with `microphone`),
+ * manifest for the app capabilities that need it (`device.microphone-background` declares [Capture] with `microphone`),
  * with every type its lines give it and its purpose's text as `dev.exact.purpose` meta-data. Packages never start one: they claim it through
  * [ExtensionContext.foregroundService], and the service runs while any claim of its kind is held.
  */
@@ -32,7 +32,20 @@ open class ForegroundService : Service() {
     /** A call: types `phoneCall` and `microphone` (D11). */
     class Call : ForegroundService()
 
-    internal val kind: String get() = if (this is Call) "call" else "capture"
+    class Playback : ForegroundService() {
+        override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+            val result = super.onStartCommand(intent, flags, startId)
+            val action = Claims.displayed(kind)?.pausePlayback
+            if (action != null && intent?.action == action.first) action.second()
+            return result
+        }
+    }
+
+    internal val kind: String get() = when (this) {
+        is Call -> "call"
+        is Playback -> "playback"
+        else -> "capture"
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -93,6 +106,7 @@ class ForegroundClaim internal constructor(
         private set
 
     internal var released = false
+    internal var pausePlayback: Pair<String, () -> Unit>? = null
 
     /** The types the service last promoted with that [promoted] was told of: it hears each new set once. */
     internal var told: Set<String> = emptySet()
@@ -119,12 +133,26 @@ class ForegroundClaim internal constructor(
 }
 
 /** What [ExtensionContext.foregroundService] gives a package: claims on the host's services (LLP 1133.033 D2). */
-class ForegroundServices internal constructor(private val application: Context, private val extension: String, private val agent: () -> Boolean) {
+class ForegroundServices internal constructor(
+    private val application: Context,
+    private val extension: String,
+    private val hostPlayback: Boolean = false,
+    private val agent: () -> Boolean,
+) {
+    companion object {
+        fun playback(context: Context, notification: (Notification.Builder) -> Unit, pauseAction: String, pause: () -> Unit,
+                     lost: (String) -> Unit): ForegroundClaim? =
+            ForegroundServices(context.applicationContext, "media", hostPlayback = true) { false }
+                .claim("playback", setOf("mediaPlayback"), "app", notification = notification, lost = lost)
+                ?.also { it.pausePlayback = pauseAction to pause }
+    }
+
     /** Whether the app's lines declare a service of [kind]: the manifest has its class. */
-    fun declared(kind: String): Boolean = Claims.declared(application, kind)
+    fun declared(kind: String): Boolean = (kind != "playback" || hostPlayback) && Claims.declared(application, kind)
 
     /** Whether the app's lines declare a service of [kind] with [type] among its types (`microphone`, …). */
-    fun declared(kind: String, type: String): Boolean = Claims.declared(application, kind, type)
+    fun declared(kind: String, type: String): Boolean =
+        (hostPlayback || (kind != "playback" && type != "mediaPlayback")) && Claims.declared(application, kind, type)
 
     /**
      * Under the agent, the platform's refusal every claim meets, as the drive prefers it (`prefer extension
@@ -197,9 +225,13 @@ internal object Claims {
     private val services = HashMap<String, ForegroundService>()
     private val activeServices = HashSet<String>()
     internal val keepsExecution: Boolean get() = held.any { !it.agent && it.kind in activeServices }
-    private val ids = mapOf("capture" to 0x45584301, "call" to 0x45584302)
+    private val ids = mapOf("capture" to 0x45584301, "call" to 0x45584302, "playback" to 0x45584303)
 
-    fun service(kind: String): Class<out ForegroundService> = if (kind == "call") ForegroundService.Call::class.java else ForegroundService.Capture::class.java
+    fun service(kind: String): Class<out ForegroundService> = when (kind) {
+        "call" -> ForegroundService.Call::class.java
+        "playback" -> ForegroundService.Playback::class.java
+        else -> ForegroundService.Capture::class.java
+    }
 
     fun declared(application: Context, kind: String): Boolean = try {
         application.packageManager.getServiceInfo(ComponentName(application, service(kind)), 0); true
@@ -213,6 +245,7 @@ internal object Claims {
 
     /** A type's `ServiceInfo` bit; 0 for one this host does not run. `microphone` is API 30's. */
     private fun bit(type: String): Int = when (type) {
+        "mediaPlayback" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         "phoneCall" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
         "mediaProjection" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         "microphone" -> if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
@@ -243,6 +276,8 @@ internal object Claims {
         if (due.isNotEmpty()) Handler(Looper.getMainLooper()).post { due.filter { !it.released }.forEach { it.promoted(it) } }
     }
 
+    fun displayed(kind: String): ForegroundClaim? = held.firstOrNull { it.kind == kind && !it.agent }
+
     /** The service's notification: the oldest live claim's (D2), the module's parts first, then the claimant's (D4). */
     private fun notification(service: ForegroundService): Notification {
         val kind = service.kind
@@ -260,7 +295,7 @@ internal object Claims {
         val builder = Notification.Builder(service, channel).setSmallIcon(icon).setContentTitle(title)
             .setCategory(Notification.CATEGORY_SERVICE).setOngoing(true).setContentIntent(tap)
         if (Build.VERSION.SDK_INT >= 31) builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-        held.firstOrNull { it.kind == kind && !it.agent }?.let { claim ->
+        displayed(kind)?.let { claim ->
             builder.setWhen(claim.since).setUsesChronometer(true).setShowWhen(true)
             claim.notification(builder)
         }
@@ -277,7 +312,10 @@ internal object Claims {
 
     private fun promote(service: ForegroundService) {
         try {
-            val types = types(service.kind)
+            // Even a start whose claim was already released must promote before it stops.
+            val types = types(service.kind).ifEmpty {
+                if (service is ForegroundService.Playback) setOf("mediaPlayback") else emptySet()
+            }
             service.startForeground(ids.getValue(service.kind), notification(service), types.fold(0) { mask, type -> mask or bit(type) })
             activeServices += service.kind
             Exact.executionChanged()
@@ -309,6 +347,7 @@ internal object Claims {
     }
 
     private fun stop(service: ForegroundService) {
+        if (service is ForegroundService.Playback) services.remove(service.kind)
         activeServices -= service.kind
         Exact.executionChanged()
         service.stopForeground(Service.STOP_FOREGROUND_REMOVE)
@@ -319,6 +358,11 @@ internal object Claims {
         if (services[service.kind] === service) {
             services.remove(service.kind)
             activeServices -= service.kind
+            if (service is ForegroundService.Playback) {
+                val lost = held.filter { it.kind == service.kind && !it.agent }
+                held.removeAll(lost.toSet())
+                lost.forEach { it.released = true; it.lost("playback service destroyed") }
+            }
             Exact.executionChanged()
         }
     }

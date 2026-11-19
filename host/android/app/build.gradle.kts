@@ -25,6 +25,7 @@ val appDir = providers.gradleProperty("appDir").orNull?.let { file(it) } ?: root
 val manifest = JsonSlurper().parse(appDir.resolve("app.json")) as Map<*, *>
 val androidHost = (manifest["host"] as Map<*, *>?)?.get("android") as Map<*, *>?
 val packageId = providers.gradleProperty("applicationId").get()
+val backgroundPlayback = video && manifest["audio_session"] == "playback"
 // The manifest's `orientation` as Chromium maps an installed web app's: `-primary` is the device's own way up, a
 // bare `portrait` or `landscape` either way up by the sensor. `natural` is resolved in MainActivity.
 val screenOrientation = mapOf(
@@ -184,7 +185,11 @@ android {
     }
     // Hardware and software features from grant lines (`-PandroidFeatures`, LLP 1133.022 D18, LLP 1133.037 D17).
     val lineFeatures = providers.gradleProperty("androidFeatures").orNull?.split(',')?.filter { it.isNotBlank() }.orEmpty()
-    (providers.gradleProperty("permissions").orNull?.split(',')?.filter { it.isNotEmpty() } ?: emptyList())
+    val playbackPermissions = if (backgroundPlayback) listOf(
+        "android.permission.FOREGROUND_SERVICE", "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK", "android.permission.WAKE_LOCK",
+    ) else emptyList()
+    val linePermissions = providers.gradleProperty("permissions").orNull?.split(',')?.filter { it.isNotEmpty() }.orEmpty()
+    (linePermissions + playbackPermissions).distinct()
         .takeIf { it.isNotEmpty() || fragment != null || lineFeatures.isNotEmpty() || widgetReceivers.isNotEmpty() }?.let { names ->
         val permissions = layout.buildDirectory.file("permissions/AndroidManifest.xml").get().asFile
         permissions.parentFile.mkdirs()
@@ -207,7 +212,9 @@ android {
         // The purpose is the notification's title and its channel's name (D4).
         val escape = { t: String -> t.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;") }
         @Suppress("UNCHECKED_CAST")
-        val services = (providers.gradleProperty("foregroundServices").orNull?.let { JsonSlurper().parseText(it) } as Map<String, Map<String, Any?>>?).orEmpty()
+        val services = (providers.gradleProperty("foregroundServices").orNull?.let { JsonSlurper().parseText(it) } as Map<String, Map<String, Any?>>?).orEmpty() +
+            if (backgroundPlayback) mapOf("playback" to mapOf("types" to listOf("mediaPlayback"),
+                "purpose" to providers.gradleProperty("appName").get())) else emptyMap()
         val service = { kind: String, declared: Map<String, Any?> ->
             "        <service android:name=\"dev.exact.canvas.ForegroundService\$${kind.replaceFirstChar { it.uppercase() }}\" android:exported=\"false\"\n" +
                 "            android:foregroundServiceType=\"${(declared["types"] as List<*>).joinToString("|")}\">\n" +

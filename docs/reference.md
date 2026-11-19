@@ -4264,8 +4264,14 @@ to place frames; startup waits up to 100 ms for that timestamp, then uses the
 stream's buffer size as a latency estimate if none is available. Late effects
 start from their attack. The idle stream closes after its last frames reach the
 speaker and releases its focus claim. A failed open or disconnected stream is
-reported; a play at least one second after the failure tries again. Background
-playback, MIDI output and timed sequence haptics on Android remain unavailable.
+reported; a play at least one second after the failure tries again. MIDI output
+and timed sequence haptics are unavailable on Android.
+
+On Android, set `"audio_session": "playback"` in `app.json` to let an audible
+`audio` element keep playing when the user goes Home or locks the device. The
+app's foreground playback service provides a system media notification. The
+service ends when the player pauses, reaches the end, or leaves the page.
+A `video` pauses when the activity stops and keeps its place for the next start.
 
 The Mac has no session. A development run with `EXACT_SOUND_CHECK=1` taps the
 engine's main mixer and journals (and prints) how far each onset after a

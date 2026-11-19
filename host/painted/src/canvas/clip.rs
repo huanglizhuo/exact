@@ -110,10 +110,15 @@ impl Recorder {
         direct: bool,
     ) {
         let bounds = self.on_page(shape.rect, ts);
-        if self.culled(bounds) {
-            return;
+        let boxless_audio =
+            kind == crate::paint::NativeKind::Video && (shape.rect.2 <= 0.0 || shape.rect.3 <= 0.0);
+        // A boxless player has nothing for the clip to hide.
+        if !boxless_audio {
+            if self.culled(bounds) {
+                return;
+            }
+            self.need(bounds);
         }
-        self.need(bounds);
         self.transform(ts);
         if kind == crate::paint::NativeKind::Surface {
             self.direct.surfaces += 1;

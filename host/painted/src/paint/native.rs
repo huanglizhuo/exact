@@ -6,6 +6,10 @@
 //! clips and stacks as the box does. Other backends draw nothing for them.
 use super::*;
 
+pub(super) fn is_audio(node: &NodeRef<'_>) -> bool {
+    node.node_type == NodeType::Video && node.props.str(PropId::SemanticTag) == Some("audio")
+}
+
 pub(crate) fn object_fit_of(node: &NodeRef<'_>) -> ObjectFit {
     if node.node_type == NodeType::Video {
         exact_kernel::object::video_fit(
@@ -135,6 +139,10 @@ impl Painter {
     ) {
         let p = node.props;
         let flag = |id| p.bool(id) == Some(true);
+        let audio = is_audio(node);
+        if (edge.rect.2 <= 0.0 || edge.rect.3 <= 0.0) && !audio {
+            return;
+        }
         let (kind, props) = match node.node_type {
             // @ref LLP 1042.001 D3, D5 — every prop the player maps; an
             // unset `paused` or `currentTime` is null, so the player knows
@@ -161,7 +169,7 @@ impl Painter {
                         "preferredMaximumResolution": p.str(PropId::PreferredMaximumResolution),
                         "preferredPeakBitRate": number(PropId::PreferredPeakBitRate),
                         "preventsDisplaySleepDuringVideoPlayback": p.bool(PropId::PreventsDisplaySleepDuringVideoPlayback),
-                        "audio": p.str(PropId::SemanticTag) == Some("audio"),
+                        "audio": audio,
                         "label": p.str(PropId::AccessibilityLabel),
                         "timeupdate": self.media.timed.contains(&node.key),
                         "focused": self.media.focused == Some(node.key),
@@ -226,9 +234,6 @@ impl Painter {
             NodeType::Canvas => (NativeKind::Surface, serde_json::json!({})),
             _ => return,
         };
-        if edge.rect.2 <= 0.0 || edge.rect.3 <= 0.0 {
-            return;
-        }
         self.backend.native(
             node.id,
             kind,

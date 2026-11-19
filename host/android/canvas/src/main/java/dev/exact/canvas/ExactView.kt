@@ -973,6 +973,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         // After the stream: a row drawn again under a new id names its elements before the old row lets them go.
         natives?.let { n -> for (id in freed) n.rowFreed(id); n.unrowed(unrowedSeen) }
         feedRows()
+        natives?.finishPlaybackMove()
         placeLater()
         // The shared copies live for one stream: kept longer, they hold pictures exact2 has let go of from the GC.
         picturesCopy = null; playingCopy = null; heldCopy = null
@@ -1136,7 +1137,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
                     rowW = 0
                     var j = body + len
                     // (With an owner: its streams are copies that outlive the next one.)
-                    if (laterNs > 0 && owner != null && async && !shown && outerRow == 0 && !skipDefs) {
+                    if (laterNs > 0 && owner != null && async && !shown && outerRow == 0 && !skipDefs && natives?.movingPlayback != true) {
                         // Out of view and not about to come into it: what it and its slots and layers define (faces,
                         // pictures, platform views, nodes) is known now, as the rows after it may draw with them; its
                         // drawing is made in the frames after ([makeLater]), a few rows a frame.

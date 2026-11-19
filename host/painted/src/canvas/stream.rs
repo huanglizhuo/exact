@@ -481,6 +481,61 @@ mod tests {
     }
 
     #[test]
+    fn boxless_audio_is_recorded_without_a_box() {
+        use crate::presenter::{PainterChoice, Presenter};
+
+        let source = r#"component App
+  view
+    column width=160 height=160 overflow="hidden"
+      audio "assets/radio.mp3" autoplay=true
+      video "assets/hidden.mp4" display="none"
+      video "assets/visible.mp4" width=60 height=40
+"#;
+        let (mut p, error) = Presenter::boot_with_fixture_fonts(
+            &crate::test_plan(source),
+            (),
+            (200., 200.),
+            1.,
+            std::path::PathBuf::new(),
+            PainterChoice::Canvas,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.frame();
+        let ops = FINISHED.with(|f| f.borrow_mut().take()).unwrap();
+        let mut at = 0;
+        let mut players = Vec::new();
+        while at < ops.len() {
+            if ops[at] == NATIVE && ops[at + 2] == 0 {
+                let len = ops[at + 15] as usize;
+                let bytes: Vec<_> = ops[at + 16..at + 16 + len.div_ceil(4)]
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .take(len)
+                    .collect();
+                let props = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+                players.push((
+                    f32::from_bits(ops[at + 5]),
+                    f32::from_bits(ops[at + 6]),
+                    props,
+                ));
+            }
+            at = end(&ops, at).expect("valid Canvas stream");
+        }
+        assert_eq!(players.len(), 2, "{players:?}");
+        let (w, h, audio) = &players[0];
+        assert_eq!((*w, *h), (0., 0.));
+        assert_eq!(audio["src"], "assets/radio.mp3");
+        assert_eq!(audio["audio"], true);
+        assert_eq!(audio["controls"], false);
+        assert_eq!(audio["autoplay"], true);
+        let (w, h, video) = &players[1];
+        assert_eq!((*w, *h), (60., 40.));
+        assert_eq!(video["src"], "assets/visible.mp4");
+        assert_eq!(video["audio"], false);
+    }
+
+    #[test]
     fn iframe_sandbox_presence_survives_the_canvas_stream() {
         use crate::presenter::{PainterChoice, Presenter};
 

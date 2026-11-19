@@ -2,6 +2,7 @@ package dev.exact.canvas
 
 import android.app.Activity
 import android.content.ComponentName
+import android.content.Intent
 import android.content.pm.ServiceInfo
 import org.junit.After
 import org.junit.Assert.*
@@ -24,19 +25,23 @@ class ForegroundStartTest {
     private val services = ForegroundServices(application, "calls") { false }
 
     @Before fun declare() {
-        // The app's lines declare the call service with its type, as the build's manifest does.
-        val info = ServiceInfo().apply {
-            packageName = application.packageName
-            name = ForegroundService.Call::class.java.name
-        }
-        // `foregroundServiceType` has a getter alone; the manifest's attribute sets the field.
-        ServiceInfo::class.java.getDeclaredField("mForegroundServiceType").apply { isAccessible = true }
-            .setInt(info, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
-        shadowOf(application.packageManager).addOrUpdateService(info)
+        declare(ForegroundService.Call::class.java, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+        declare(ForegroundService.Playback::class.java, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
         Extensions.front = { activity }
         Extensions.started()
         Extensions.resumed()
+    }
+
+    private fun declare(service: Class<out ForegroundService>, type: Int) {
+        val info = ServiceInfo().apply {
+            packageName = application.packageName
+            name = service.name
+        }
+        // `foregroundServiceType` has a getter alone; the manifest's attribute sets the field.
+        ServiceInfo::class.java.getDeclaredField("mForegroundServiceType").apply { isAccessible = true }
+            .setInt(info, type)
+        shadowOf(application.packageManager).addOrUpdateService(info)
     }
 
     @After fun leave() {
@@ -70,6 +75,39 @@ class ForegroundStartTest {
             assertEquals(false, ExtensionInvokeTest.Host.eligibility.last())
             assertEquals(true, ExtensionInvokeTest.Host.visibility.last())
         } finally { service.onDestroy() }
+    }
+
+    @Test fun playbackPauseAndServiceLossEndBackgroundExecution() {
+        lateinit var claim: ForegroundClaim
+        val pauseAction = "app.pause"
+        claim = ForegroundServices.playback(application, {}, pauseAction, { claim.release() }, {})!!
+        assertEquals(ComponentName(application, ForegroundService.Playback::class.java), started())
+        val service = Robolectric.buildService(ForegroundService.Playback::class.java).create().get()
+        try {
+            service.onStartCommand(null, 0, 1)
+            Exact.hidden(true)
+            assertTrue(Exact.executionEligible())
+            service.onStartCommand(Intent(pauseAction), 0, 2)
+            assertTrue(claim.released)
+            assertFalse(Exact.executionEligible())
+        } finally { service.onDestroy() }
+
+        var lost = false
+        val next = ForegroundServices.playback(application, {}, pauseAction, {}, { lost = true })!!
+        val replacement = Robolectric.buildService(ForegroundService.Playback::class.java).create().get()
+        replacement.onStartCommand(null, 0, 1)
+        assertTrue(Exact.executionEligible())
+        replacement.onDestroy()
+        assertTrue(lost)
+        assertTrue(next.released)
+        assertFalse(Exact.executionEligible())
+    }
+
+    @Test fun extensionClaimsCannotUseTheHostsPlaybackService() {
+        assertFalse(services.declared("playback"))
+        assertFalse(services.declared("playback", "mediaPlayback"))
+        assertNull(services.claim("playback", setOf("mediaPlayback"), "app"))
+        assertNull(started())
     }
 
     @Test fun aFailedPromotionCannotKeepExecutionAfterTheActivityStops() {

@@ -72,11 +72,15 @@ interface VideoPlayer {
     val lendable: Boolean
     /** Playing on its own account, not under Chrome's off-screen rule: it keeps its player out of view (D1). */
     val engaged: Boolean
+    /** The player has claimed Android's foreground playback service for an active audio element. */
+    val backgroundPlayback: Boolean get() = false
     /** The controller's view with `controls` (Media3's `PlayerView`), which reports itself to accessibility services
      * at the node (D11); null without. */
     val controller: View?
     /** A loan begins: this player reports to [sink] until [release] or the next bind. */
     fun bind(sink: MediaSink)
+    /** The reader changed while this loan kept playing. */
+    fun move(sink: MediaSink) {}
     /** Every prop of the element as the painter names it, with `uri` (the resolved source) or `refused` (why it
      * was refused) beside `src`, and the content box in device pixels. [from]: the record a loan starts from, given
      * with the loan's first update. */
@@ -166,7 +170,7 @@ class Natives(
         super.requestDisallowInterceptTouchEvent(disallow)
     }
 
-    private class Element(val id: Int, val kind: Int, var view: View, val node: RenderNode) {
+    private class Element(val id: Int, val kind: Int, var view: View, val node: RenderNode, val audio: Boolean = false) {
         var props = ""
         var module: String? = null
         var generation = 0
@@ -622,13 +626,14 @@ class Natives(
         }
         val json = if (kind == 2 || kind == 0) JSONObject(props) else null
         val module = if (kind == 2) json?.optString("module") else null
+        val audio = kind == 0 && json?.optBoolean("audio") == true
         val generation = json?.optInt("generation") ?: 0
         val slot = json?.optInt("slot") ?: 0
         val session = json?.optLong("session") ?: 0L
         var e = elements[id]
-        if (e == null || e.kind != kind || ((kind == 2 || kind == 0) && (e.generation != generation || e.slot != slot || e.module != module || e.session != session))) {
+        if (e == null || e.kind != kind || e.audio != audio || ((kind == 2 || kind == 0) && (e.generation != generation || e.slot != slot || e.module != module || e.session != session))) {
             e?.let { release(it) }
-            val created = if (lazy && row != 0 && ((kind == 0 && videos != null && lazyVideo) || kind == 1 || (kind == 2 && modules.containsKey(module)))) {
+            val created = if (lazy && row != 0 && ((kind == 0 && !audio && videos != null && lazyVideo) || kind == 1 || (kind == 2 && modules.containsKey(module)))) {
                 Element(id, kind, standIn, RenderNode("exact native")).also {
                     it.parked = true; it.module = module
                     it.generation = generation; it.slot = slot; it.session = session
@@ -728,7 +733,7 @@ class Natives(
                 // when every other is in view, or this row is. Otherwise this one waits for the next call. (A
                 // window that leads names rows a viewport ahead while the last still has its view half a viewport
                 // behind: two maps for map rows two viewports apart, 110 MB each, and both kept after.)
-                val other = { o: Element -> o !== e && !o.parked && o.kind == e.kind && o.module == e.module && o.placed && !o.rows.contains(0) }
+                val other = { o: Element -> o !== e && !o.parked && !o.audio && o.kind == e.kind && o.module == e.module && o.placed && !o.rows.contains(0) }
                 val lend = elements.values.firstOrNull { o -> o.kind == e.kind && o.module == e.module && far(o, show) }
                     ?: elements.values.firstOrNull { o -> other(o) && o.rows.none { seen.contains(it) } }
                 if (lend != null) park(lend)
@@ -750,11 +755,11 @@ class Natives(
 
     /** Whether [e] has a view of its own that none of its rows, all the reader's to place, is within [zone] to use. */
     private fun far(e: Element, zone: Set<Int>): Boolean =
-        !e.parked && pooled(e.kind) && e.placed && !e.rows.contains(0) && e.rows.none { zone.contains(it) } &&
+        !e.parked && pooled(e) && e.placed && !e.rows.contains(0) && e.rows.none { zone.contains(it) } &&
             !(e.kind == 0 && players[e.view]?.engaged == true)
 
-    /** The kinds whose views are kept and lent: a video's TextureView with its player, a WebView, a module's view. */
-    private fun pooled(kind: Int) = (kind == 0 && lazyVideo) || kind == 1 || kind == 2
+    /** Video, WebView and module views can be reused for other rows. */
+    private fun pooled(e: Element) = (e.kind == 0 && !e.audio && lazyVideo) || e.kind == 1 || e.kind == 2
 
     /** lazyvideo=0: a video row has a player of its own for as long as the stream keeps the row, playing whether
      * in view or not, to compare. */
@@ -763,6 +768,10 @@ class Natives(
     private val players = HashMap<View, VideoPlayer>()
     private val sources = HashMap<View, String>()
     private val videoPool = ArrayList<View>()
+    private var mediaStopped = false
+    internal var movingPlayback = false
+        private set
+    private val mediaReports by lazy { android.os.Handler(context.mainLooper) }
     /** Said once: the plan has a `video` this APK links no player for (LLP 1042.001 D2). */
     private var noPlayerSaid = false
 
@@ -779,12 +788,15 @@ class Natives(
     private fun sink(e: Element, view: View): MediaSink {
         val loan = ++e.loan
         fun open() = elements[e.id] === e && !e.parked && e.view === view && e.loan == loan
-        fun send(run: () -> Unit) { if (open()) post { if (elements[e.id] === e) run() } }
+        fun send(run: () -> Unit) { if (open()) mediaReports.post { if (elements[e.id] === e) run() } }
         return object : MediaSink {
             override fun event(name: String, payload: String) =
                 send { Exact.media(e.id, e.slot, e.generation, e.session, name, payload, "") }
-            override fun state(json: String) =
-                send { Exact.media(e.id, e.slot, e.generation, e.session, "", "", json) }
+            override fun state(json: String) = send {
+                Exact.media(e.id, e.slot, e.generation, e.session, "", "", json)
+                val player = players[e.view]
+                if (mediaStopped && player != null && !player.backgroundPlayback) stopMedia(e, player)
+            }
             override fun firstFrame() =
                 send { if (e.stale) { e.stale = false; e.dirty = true; if (refresh()) frame() } }
         }
@@ -808,18 +820,51 @@ class Natives(
         if (e.started) player.snapshot()?.let { e.record?.resume = it }
     }
 
-    /** The activity stopped (LLP 1042.001 D8): each player pauses as the stop does, its state goes into its record,
-     * and it is released, so no decoder is held in the background. The reader made at the next start gives each
-     * record a player again. */
-    fun stopMedia() {
+    /** Only audio with an active playback service can keep playing while the activity is stopped. */
+    fun stopMedia(allowBackground: Boolean = true) {
+        mediaStopped = true
         for (e in elements.values) if (e.kind == 0 && !e.parked) {
-            val player = players.remove(e.view) ?: continue
-            if (e.started) { player.stop(); player.snapshot()?.let { e.record?.resume = it } }
-            e.loan++
-            player.release()
-            e.started = false
+            val player = players[e.view] ?: continue
+            if (!allowBackground || !e.audio || !player.backgroundPlayback) stopMedia(e, player)
         }
         for (v in videoPool) players.remove(v)?.release()
+    }
+
+    private fun stopMedia(e: Element, player: VideoPlayer) {
+        if (e.started) { player.stop(); keep(e) }
+        e.loan++
+        players.remove(e.view)
+        player.release()
+        e.started = false
+    }
+
+    /** A fresh reader gets a fresh stream. Keep the audio loans until that stream names their nodes again. */
+    internal fun movePlayback(to: Natives) {
+        for (e in elements.values.filter { it.audio }) {
+            val player = players[e.view]?.takeIf { it.backgroundPlayback } ?: continue
+            players.remove(e.view)
+            sources.remove(e.view)?.let { to.sources[e.view] = it }
+            elements.remove(e.id)
+            byView.remove(e.view)
+            removeView(e.view)
+            e.directRows.clear(); e.layers.clear(); e.rows.clear()
+            e.node.discardDisplayList()
+            e.placed = false
+            e.props = ""
+            to.movingPlayback = true
+            to.elements[e.id] = e
+            to.byView[e.view] = e
+            to.players[e.view] = player
+            to.addView(e.view, e.view.layoutParams)
+            to.place(e)
+            player.move(to.sink(e, e.view))
+        }
+    }
+
+    internal fun finishPlaybackMove() {
+        if (!movingPlayback) return
+        movingPlayback = false
+        for (e in elements.values.filter { it.kind == 0 && it.rows.isEmpty() }) release(e, reuse = false)
     }
 
     private fun park(e: Element) {
@@ -837,7 +882,7 @@ class Natives(
         if (view.parent == null) addView(view, LayoutParams(1, 1))
         e.view = view
         e.parked = false; waiting--
-        if (pooled(e.kind)) held++
+        if (pooled(e)) held++
         byView[view] = e
         if (e.kind == 2) bindEvents(e)
         if (e.w > 0 && e.h > 0) place(e)
@@ -868,7 +913,7 @@ class Natives(
     private fun obtain(kind: Int, json: JSONObject, id: Int = 0): View? = when (kind) {
         5 -> hatched?.invoke(id, context)?.also { (it.parent as? android.view.ViewGroup)?.removeView(it) }
         3 -> if (buffered && !refused) View(context) else TextureView(context).apply { isOpaque = false }
-        0 -> videoPool.removeLastOrNull() ?: videoView()
+        0 -> (if (json.optBoolean("audio")) null else videoPool.removeLastOrNull()) ?: videoView()
         1 -> webPool.removeLastOrNull()?.apply { settings.javaScriptEnabled = true; onResume() } ?: webView()
         else -> {
             val name = json.optString("module")
@@ -931,7 +976,7 @@ class Natives(
         val json = JSONObject(props)
         val view = obtain(kind, json, id) ?: return null
         if (view.parent == null) addView(view, LayoutParams(1, 1))
-        val e = Element(id, kind, view, RenderNode("exact native"))
+        val e = Element(id, kind, view, RenderNode("exact native"), audio = kind == 0 && json.optBoolean("audio"))
         if (kind == 2) {
             e.module = json.optString("module")
             e.generation = json.optInt("generation")
@@ -939,7 +984,7 @@ class Natives(
             e.slot = json.optInt("slot")
             bindEvents(e)
         }
-        if (pooled(kind)) held++
+        if (pooled(e)) held++
         if (kind == 3) { if (view is TextureView) listen(e, view) else e.buffers = true; frameRate(e) }
         return e
     }
@@ -1201,14 +1246,14 @@ class Natives(
     private fun retire(e: Element, reuse: Boolean = true) {
         if (e.kind == 2) retiring?.invoke(e.view)
         e.eventBinding++
-        if (pooled(e.kind)) held--
+        if (pooled(e)) held--
         val module = e.module?.let { modules[it] }
         if (e.kind == 0) {
             val player = players[e.view]
             // Out of view: the off-screen rule pauses it first, so the record says it resumes when seen (D1).
             if (player != null && e.started) { player.shown(false); player.stop(); keep(e) }
             e.loan++
-            if (player != null && player.lendable && lazyVideo && videoPool.size < VIDEO_POOL) {
+            if (!e.audio && player != null && player.lendable && lazyVideo && videoPool.size < VIDEO_POOL) {
                 // Kept with its player, paused: the next video row's, prepared again only for another source.
                 videoPool.add(e.view)
             } else {

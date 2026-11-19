@@ -8,6 +8,9 @@ import android.widget.Button
 import android.widget.FrameLayout
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,13 +31,19 @@ class NativesFocusTest {
         override val view: View = FrameLayout(context).apply { addView(button, 100, 50) }
         override val lendable = false
         override val engaged = false
+        override var backgroundPlayback = false
         override val controller: View get() = view
-        override fun bind(sink: MediaSink) {}
+        var binds = 0
+        var moves = 0
+        var stopped = false
+        var released = false
+        override fun bind(sink: MediaSink) { binds++ }
+        override fun move(sink: MediaSink) { moves++ }
         override fun update(props: JSONObject, width: Int, height: Int, from: MediaRecord.Resume?) {}
         override fun shown(inView: Boolean) {}
         override fun snapshot(): MediaRecord.Resume? = null
-        override fun stop() {}
-        override fun release() {}
+        override fun stop() { stopped = true }
+        override fun release() { released = true }
     }
 
     /** The reader's view, which takes Tab, as exact2 moves its focus by it, and no arrow, as on a phone. */
@@ -94,5 +103,41 @@ class NativesFocusTest {
         val s = setup()
         s.natives.ensure(1, 0, 100, 50, props(focused = false), 0)
         assertTrue(s.reader.isFocused)
+    }
+
+    @Test fun activeAudioSurvivesAStoppedReaderButVideoIsReleased() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val players = ArrayList<Player>()
+        fun reader() = Natives(activity, { File(".") }, emptyMap(), { context -> Player(context).also { players += it } })
+        val before = reader().apply { lazy = true }
+        val audioProps = JSONObject(props(focused = false)).put("audio", true).toString()
+        before.ensure(1, 0, 100, 50, audioProps, 3)
+        before.ensure(2, 0, 100, 50, props(focused = false), 0)
+        val (audio, video) = players
+        audio.backgroundPlayback = true
+        before.stopMedia()
+        assertTrue(video.stopped)
+        assertTrue(video.released)
+        assertFalse(audio.stopped)
+        assertFalse(audio.released)
+
+        val after = reader()
+        before.movePlayback(after)
+        before.destroyAll()
+        after.ensure(1, 0, 100, 50, audioProps, 0)
+        after.finishPlaybackMove()
+        assertSame(audio.view, after.controller(1))
+        assertEquals(1, audio.binds)
+        assertEquals(1, audio.moves)
+        assertFalse(audio.stopped)
+
+        after.stopMedia()
+        val empty = reader()
+        after.movePlayback(empty)
+        after.destroyAll()
+        empty.finishPlaybackMove()
+        assertNull(empty.controller(1))
+        assertTrue(audio.stopped)
+        assertTrue(audio.released)
     }
 }

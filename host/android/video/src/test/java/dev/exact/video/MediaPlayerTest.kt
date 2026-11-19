@@ -1,10 +1,14 @@
 package dev.exact.video
 
 import android.app.Activity
+import android.app.Notification
+import android.content.ComponentName
+import android.content.pm.ServiceInfo
 import android.os.Looper
 import android.view.View
 import android.widget.FrameLayout
 import androidx.media3.ui.PlayerView
+import dev.exact.canvas.ForegroundService
 import dev.exact.canvas.MediaSink
 import org.json.JSONArray
 import org.json.JSONObject
@@ -42,6 +46,59 @@ class MediaPlayerTest {
         .apply { for ((k, v) in pairs) put(k, v ?: JSONObject.NULL) }
 
     @After fun release() { made.forEach { it.release() }; shadowOf(Looper.getMainLooper()).idle() }
+
+    @Test fun anotherBackgroundPlayerKeepsTheFirstPlayingAndSharesTheService() {
+        val application = RuntimeEnvironment.getApplication()
+        val component = ComponentName(application, ForegroundService.Playback::class.java)
+        val info = ServiceInfo().apply {
+            packageName = component.packageName
+            name = component.className
+        }
+        ServiceInfo::class.java.getDeclaredField("mForegroundServiceType").apply { isAccessible = true }
+            .setInt(info, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        shadowOf(application.packageManager).addOrUpdateService(info)
+        // Match the app's onStart without booting a native Exact session in the video arm.
+        val extensions = Class.forName("dev.exact.canvas.Extensions")
+        val lifecycle = extensions.getField("INSTANCE").get(null)
+        extensions.getMethod("started").invoke(lifecycle)
+        val controller = Robolectric.buildService(ForegroundService.Playback::class.java).create()
+        val service = controller.get()
+        val foreground = shadowOf(service)
+        lateinit var first: Playback.Claim
+        lateinit var second: Playback.Claim
+        var firstPauses = 0
+        var secondPauses = 0
+        try {
+            first = Playback.claim(application, {}, { firstPauses++; first.release() })!!
+            first.update(true, "First")
+            val start = shadowOf(application).nextStartedService
+            assertEquals(component, start.component)
+            service.onStartCommand(start, 0, 1)
+            val firstAction = shadowOf(foreground.lastForegroundNotification.actions[0].actionIntent).savedIntent
+
+            second = Playback.claim(application, {}, { secondPauses++; second.release() })!!
+            second.update(true, "Second")
+            assertEquals(0, firstPauses)
+            assertFalse(foreground.isStoppedBySelf)
+            assertEquals("First", foreground.lastForegroundNotification.extras.getCharSequence(Notification.EXTRA_TITLE))
+
+            service.onStartCommand(firstAction, 0, 2)
+            assertEquals(1, firstPauses)
+            assertEquals(0, secondPauses)
+            assertFalse(foreground.isStoppedBySelf)
+            assertEquals("Second", foreground.lastForegroundNotification.extras.getCharSequence(Notification.EXTRA_TITLE))
+
+            service.onStartCommand(firstAction, 0, 3)
+            assertEquals(0, secondPauses)
+            val secondAction = shadowOf(foreground.lastForegroundNotification.actions[0].actionIntent).savedIntent
+            service.onStartCommand(secondAction, 0, 4)
+            assertEquals(1, secondPauses)
+            assertTrue(foreground.isStoppedBySelf)
+        } finally {
+            controller.destroy()
+            extensions.getMethod("stopped", Boolean::class.javaPrimitiveType).invoke(lifecycle, true)
+        }
+    }
 
     @Test fun anUnchangedPausedFalseAfterARebuildIsNoRequestToPlay() {
         val first = player(); val events = Events()
